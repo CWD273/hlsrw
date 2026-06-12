@@ -2,11 +2,15 @@
 
 const REDIRECT_CODES = new Set([301, 302, 303, 307, 308]);
 
+// We mimic an Apple TV / iOS device connection structure to avoid data-center blacklists
 const DEFAULT_HEADERS = {
-  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+  'User-Agent': 'Mozilla/5.0 (Apple TV; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
   'Accept': '*/*',
+  'Accept-Language': 'en-US,en;q=0.9',
+  'Connection': 'keep-alive',
 };
 
+/** Resolve a possibly-relative URL against a base. */
 function resolveUrl(url, baseUrl) {
   if (url.startsWith('http://') || url.startsWith('https://')) return url;
   if (url.startsWith('/')) {
@@ -16,6 +20,7 @@ function resolveUrl(url, baseUrl) {
   return `${baseUrl}/${url}`;
 }
 
+/** Strip the filename from a URL, returning the directory base. */
 function getBaseUrl(url) {
   const parsed = new URL(url);
   const parts = parsed.pathname.split('/');
@@ -23,6 +28,7 @@ function getBaseUrl(url) {
   return `${parsed.origin}${parts.join('/')}`;
 }
 
+/** Detect whether a URL / content-type / body looks like an M3U / M3U8. */
 function isPlaylist(url, contentType, bodyStart) {
   const u = url.toLowerCase();
   if (u.includes('.m3u8') || u.includes('.m3u')) return true;
@@ -38,6 +44,7 @@ function rewritePlaylist(content, baseUrl, host) {
     const trimmed = line.trim();
     if (!trimmed) return line;
 
+    // Tags with URI= attributes (e.g. #EXT-X-KEY)
     if (trimmed.startsWith('#') && trimmed.includes('URI=')) {
       return line.replace(/URI="([^"]+)"/g, (_, uri) => {
         const full = resolveUrl(uri, baseUrl);
@@ -45,12 +52,16 @@ function rewritePlaylist(content, baseUrl, host) {
       });
     }
 
+    // Pure comment / directive lines without URI
     if (trimmed.startsWith('#')) return line;
 
+    // Segment / child-playlist URL
     const full = resolveUrl(trimmed, baseUrl);
     return `https://${host}/api/proxy?url=${encodeURIComponent(full)}`;
   }).join('\n');
 }
+
+// ─── Synthetic M3U8 wrapper for a TS stream ──────────────────────────────────
 
 function buildTsWrapperM3u8(tsProxyUrl) {
   return [
@@ -72,14 +83,20 @@ export default {
     const urlObj = new URL(request.url);
     const host = urlObj.host;
 
+    // Route matching validation
     if (urlObj.pathname !== '/api/proxy') {
       return new Response('Not Found', { status: 404 });
     }
 
+    // Handle CORS preflight (OPTIONS)
     if (request.method === 'OPTIONS') {
-      return new Response(null, { status: 200, headers: getCorsHeaders() });
+      return new Response(null, {
+        status: 200,
+        headers: getCorsHeaders()
+      });
     }
 
+    // Only allow GET and HEAD methods
     if (request.method !== 'GET' && request.method !== 'HEAD') {
       return new Response(JSON.stringify({ error: 'Method Not Allowed' }), {
         status: 405,
@@ -98,9 +115,19 @@ export default {
     }
 
     try {
+      // ── Step 1: Spoof incoming request to look like a direct connection
+      const targetUrlObj = new URL(targetUrl);
+      const iptvHeaders = new Headers(DEFAULT_HEADERS);
+      
+      // Override Host, Origin, and Referer to point directly to the IPTV stream domain
+      iptvHeaders.set('Host', targetUrlObj.host);
+      iptvHeaders.set('Origin', targetUrlObj.origin);
+      iptvHeaders.set('Referer', targetUrlObj.origin + '/');
+
+      // Request upstream while following redirects natively
       const upstreamResponse = await fetch(targetUrl, {
         method: 'GET',
-        headers: DEFAULT_HEADERS,
+        headers: iptvHeaders,
         redirect: 'follow'
       });
 
@@ -116,11 +143,15 @@ export default {
 
       const finalUrl = upstreamResponse.url;
       const contentType = upstreamResponse.headers.get('content-type') || '';
+
+      // ── Step 2: Determine content format ─────────────────────────────────
       const looksLikePlaylist = isPlaylist(targetUrl, contentType, null);
 
+      // ── Case A: Playlist parsing & proxy URL rewrite ─────────────────────
       if (looksLikePlaylist) {
         const data = await upstreamResponse.text();
 
+        // Check payload structure if headers are generic
         if (!isPlaylist(finalUrl, contentType, data)) {
           return streamTs(finalUrl, wantM3u, host);
         }
@@ -140,6 +171,7 @@ export default {
         });
       }
 
+      // ── Case B: Direct Chunked Stream Binary Forwarding ──────────────────
       if (!wantM3u) {
         const headers = {
           'Content-Type': 'video/mp2t',
@@ -149,9 +181,14 @@ export default {
         };
         
         const contentLength = upstreamResponse.headers.get('content-length');
-        if (contentLength) headers['Content-Length'] = contentLength;
+        if (contentLength) {
+          headers['Content-Length'] = contentLength;
+        }
 
-        return new Response(upstreamResponse.body, { status: 200, headers });
+        return new Response(upstreamResponse.body, {
+          status: 200,
+          headers
+        });
       } else {
         return streamTs(finalUrl, wantM3u, host);
       }
@@ -165,6 +202,8 @@ export default {
     }
   }
 };
+
+// ─── TS streaming logic (Fallback & Wrapper handler) ───────────────────────
 
 async function streamTs(finalUrl, wantM3u, host) {
   if (wantM3u) {
@@ -183,7 +222,14 @@ async function streamTs(finalUrl, wantM3u, host) {
     });
   }
 
-  const tsRes = await fetch(finalUrl, { headers: DEFAULT_HEADERS });
+  // Build the same masked header architecture for the fallback stream
+  const targetUrlObj = new URL(finalUrl);
+  const iptvHeaders = new Headers(DEFAULT_HEADERS);
+  iptvHeaders.set('Host', targetUrlObj.host);
+  iptvHeaders.set('Origin', targetUrlObj.origin);
+  iptvHeaders.set('Referer', targetUrlObj.origin + '/');
+
+  const tsRes = await fetch(finalUrl, { headers: iptvHeaders });
   const headers = {
     'Content-Type': 'video/mp2t',
     'Cache-Control': 'no-cache, no-store, must-revalidate',
@@ -194,8 +240,13 @@ async function streamTs(finalUrl, wantM3u, host) {
   const contentLength = tsRes.headers.get('content-length');
   if (contentLength) headers['Content-Length'] = contentLength;
 
-  return new Response(tsRes.body, { status: 200, headers });
+  return new Response(tsRes.body, {
+    status: 200,
+    headers
+  });
 }
+
+// ─── Shared CORS Configuration ──────────────────────────────────────────────
 
 function getCorsHeaders() {
   return {
