@@ -1,0 +1,9 @@
+name = "hlsr-proxy"
+main = "index.js"
+compatibility_date = "2026-06-12"
+
+[http]
+# This mirrors your original routing rules from vercel.json
+routes = [
+  { pattern = "*/api/proxy", zone_id = "" }
+]
